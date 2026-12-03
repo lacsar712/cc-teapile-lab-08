@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services.ferment_rules import seal_verdict
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -128,6 +129,170 @@ def pile_snapshot(pile_no: str) -> dict[str, Any]:
         "judge": dict(judge) if judge else None,
         "store": dict(store) if store else None,
         "blend": dict(blend) if blend else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# teapile-08：发酵终点旁证 + 封存对账灯（假绿封堵，归属 judge_svc 一层）
+# ---------------------------------------------------------------------------
+
+def _resolve_blend(*, blend_no: str | None = None, pile_no: str | None = None,
+                   item_id: int | None = None) -> dict[str, Any] | None:
+    with connect() as conn:
+        if item_id is not None:
+            r = conn.execute("SELECT * FROM blend_seal WHERE id=?", (item_id,)).fetchone()
+        elif blend_no:
+            r = conn.execute(
+                "SELECT * FROM blend_seal WHERE blend_no=? ORDER BY id DESC LIMIT 1", (blend_no,)
+            ).fetchone()
+        elif pile_no:
+            r = conn.execute(
+                "SELECT * FROM blend_seal WHERE pile_no=? ORDER BY id DESC LIMIT 1", (pile_no,)
+            ).fetchone()
+        else:
+            r = None
+    return dict(r) if r else None
+
+
+def endpoint_evidence(pile_no: str, judge_no: str | None = None) -> dict[str, Any]:
+    """终点旁证：按拼配绑定的 judge_no 精确取发酵终点档，核对是否「已达终点」。
+
+    退堆（status 或 rank）一票否决；绑定号与旁证号不一致也算账实不符。
+    """
+    with connect() as conn:
+        j = None
+        if judge_no:
+            j = conn.execute(
+                "SELECT * FROM ferment_judge WHERE judge_no=? AND pile_no=? ORDER BY id DESC LIMIT 1",
+                (judge_no, pile_no),
+            ).fetchone()
+            if not j:
+                j = conn.execute(
+                    "SELECT * FROM ferment_judge WHERE judge_no=? ORDER BY id DESC LIMIT 1",
+                    (judge_no,),
+                ).fetchone()
+        if not j and pile_no:
+            j = conn.execute(
+                "SELECT * FROM ferment_judge WHERE pile_no=? ORDER BY id DESC LIMIT 1", (pile_no,)
+            ).fetchone()
+    judge = dict(j) if j else None
+    reasons: list[str] = []
+    bound_match = bool(judge) and (not judge_no or judge.get("judge_no") == judge_no)
+    returned = bool(judge) and (
+        judge.get("status") == "退堆" or str(judge.get("rank") or "") == "退堆"
+    )
+    endpoint_reached = bool(judge) and judge.get("status") == "已达终点" and not returned
+    if not judge:
+        reasons.append(f"判定号 {judge_no} 无发酵终点旁证档")
+    elif returned:
+        reasons.append(f"终点判定 {judge['judge_no']} 为「退堆」，退堆判定不得封存拼配样")
+    elif not bound_match:
+        reasons.append(f"拼配绑定判定号 {judge_no} 与终点旁证 {judge.get('judge_no')} 不绑定")
+    elif judge.get("status") != "已达终点":
+        reasons.append(f"终点状态「{judge.get('status')}」未达终点，不得封存拼配")
+    return {
+        "pile_no": pile_no,
+        "judge_no": judge_no,
+        "judge": judge,
+        "bound_match": bound_match,
+        "endpoint_reached": endpoint_reached,
+        "returned": returned,
+        "reasons": reasons,
+    }
+
+
+def seal_lamp(*, blend_no: str | None = None, pile_no: str | None = None,
+              item_id: int | None = None) -> dict[str, Any]:
+    """封存对账灯（页面「封存对账灯」与 /api/judges/seal-lamp 的唯一判定）。
+
+    灯语：
+      red   —— 草稿链证不齐 / 正式档与旁证不符 / 非合规态（禁止对外充当已封存）；
+      amber —— 草稿且七道链证齐套：可走正式抬封，但草稿不是已封存，绝不涂绿；
+      green —— 已封存 + 指纹 + 七道链证与终点旁证全部一致（对账平，正式集合可对外）。
+    """
+    from services import pile_gate
+
+    blend = _resolve_blend(blend_no=blend_no, pile_no=pile_no, item_id=item_id)
+    if not blend:
+        return {
+            "lamp": "red", "light": "红", "sealable": False, "reconciled": False,
+            "blend_no": blend_no, "pile_no": pile_no, "item_id": item_id,
+            "blend_status": None, "fingerprint": None,
+            "reason": "封存对账灯红：未找到拼配档", "checks": [], "evidence": None,
+        }
+
+    pno = blend.get("pile_no") or pile_no
+    snap = pile_gate.snapshot(pno) if pno else {}
+    evidence = endpoint_evidence(pile_no=pno or "", judge_no=blend.get("judge_no")) if pno else {
+        "judge": None, "reasons": ["无渥堆批号"], "endpoint_reached": False, "returned": False,
+        "bound_match": False,
+    }
+    verdict = seal_verdict(snap, blend, evidence.get("judge"))
+    status = blend.get("status")
+    fp = blend.get("fingerprint")
+    base = {
+        "blend_no": blend.get("blend_no"),
+        "pile_no": pno,
+        "item_id": blend.get("id"),
+        "blend_status": status,
+        "fingerprint": fp,
+        "lamp": "red",
+        "light": "红",
+        "sealable": False,
+        "reconciled": False,
+        "checks": verdict["checks"],
+        "evidence": {
+            "judge_no": evidence.get("judge_no"),
+            "bound_match": evidence.get("bound_match"),
+            "endpoint_reached": evidence.get("endpoint_reached"),
+            "returned": evidence.get("returned"),
+            "reasons": evidence.get("reasons"),
+            "judge": evidence.get("judge"),
+        },
+    }
+
+    if status == "已封存":
+        chain_ok = all(c["ok"] for c in verdict["chain_checks"])
+        if fp and chain_ok and evidence.get("endpoint_reached"):
+            return {
+                **base,
+                "lamp": "green", "light": "绿", "sealable": False, "reconciled": True,
+                "reason": (
+                    f"封存对账一致：{blend['blend_no']} 正式指纹 {fp}，"
+                    f"终点旁证 {evidence['judge']['judge_no']} 已达终点"
+                ),
+            }
+        broken = [c["detail"] for c in verdict["chain_checks"] if not c["ok"]]
+        if not fp:
+            broken.insert(0, "已封存但缺正式指纹，物化包未压印")
+        broken.extend(evidence.get("reasons") or [])
+        return {
+            **base,
+            "lamp": "red", "light": "红",
+            "reason": "封存对账灯红：正式档与跨表旁证不符——" + "；".join(dict.fromkeys(broken)),
+        }
+
+    if status == "草稿拼配":
+        if verdict["ok"]:
+            return {
+                **base,
+                "lamp": "amber", "light": "黄", "sealable": True, "reconciled": False,
+                "reason": (
+                    f"草稿 {blend['blend_no']} 七道链证齐套，可走正式抬封闸口压指纹；"
+                    "草稿尚未封存，对账灯不得涂绿"
+                ),
+            }
+        return {
+            **base,
+            "lamp": "red", "light": "红",
+            "reason": "封存对账灯红：草稿 " + str(blend.get("blend_no"))
+                      + " 链证不齐——" + "；".join(verdict["reasons"]),
+        }
+
+    return {
+        **base,
+        "lamp": "red", "light": "红",
+        "reason": f"封存对账灯红：拼配状态「{status}」非草稿/已封存，不得对外充当已封存",
     }
 
 

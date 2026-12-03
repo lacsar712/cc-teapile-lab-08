@@ -13,6 +13,24 @@ FRONTEND = Path(os.environ.get("TEAPILE_FRONTEND") or str(Path(__file__).resolve
 PAGE_SLUGS = ['leaves', 'piles', 'turns', 'climates', 'moistures', 'judges', 'drystores', 'blends']
 
 
+def _qget(name: str, default: str | None = None) -> str | None:
+    """从原始 QUERY_STRING 按 UTF-8 取查询参数。
+
+    Bottle 0.13 的 ``_parse_qsl`` 把 ``urllib.parse.unquote`` 固定成
+    ``encoding='latin1'``（bottle.py 中 ``urlunquote = partial(unquote, encoding='latin1')``），
+    浏览器/urllib 按标准发出的 UTF-8 百分号编码中文（如 ``pile_no=PILE-景迈03``）
+    会被还原成 latin-1 乱码，导致按中文拼配号/批号的联读查不到档。
+    本仓页面与数据一律 UTF-8，这里绕过 Bottle 的 latin1 解析，直接重解原始查询串。
+    """
+    from urllib.parse import parse_qsl
+
+    raw = request.environ.get("QUERY_STRING", "") or ""
+    for key, value in parse_qsl(raw, encoding="utf-8", errors="replace", keep_blank_values=True):
+        if key == name:
+            return value
+    return default
+
+
 def create_app() -> Bottle:
     ensure_users()
     seed_data()
@@ -50,7 +68,7 @@ def create_app() -> Bottle:
     @app.get("/api/gate/snapshot")
     def api_snapshot():
         require_login()
-        return pile_gate.snapshot(request.query.get("pile_no") or "")
+        return pile_gate.snapshot(_qget("pile_no") or "")
 
     @app.get("/api/gate/triage")
     def api_triage():
@@ -346,10 +364,81 @@ def create_app() -> Bottle:
         body = request.json or {}
         try:
             item = svc.update_status(item_id, str(body.get("status") or ""), u["username"])
+        except svc.SealGateError as e:
+            # 脏状态路径（直接把 status 改成已封存）同样走封存闸口，拒因结构化返回
+            response.status = 400
+            return {"error": str(e), "code": e.code, "reasons": e.reasons}
         except ValueError as e:
             response.status = 400
             return {"error": str(e)}
         return {"item": item}
+
+    @app.get("/api/blends/sealed")
+    def api_list_sealed_blends():
+        # 封存栏对外读口：只读正式集合（已封存+指纹+同批复核），草稿/影子在外
+        require_login()
+        return pile_gate.sealed_collection()
+
+    @app.post("/api/blends/<item_id:int>/seal")
+    def api_seal_blend_item(item_id):
+        # 正式抬封闸口：草稿 -> 七道联读账实 -> 指纹物化；拒因 400 停在封存态条
+        u = require_write()
+        from services import blend_svc as svc
+        try:
+            item = svc.seal_blend(item_id=item_id, actor=u["username"])
+        except svc.SealGateError as e:
+            response.status = 400
+            return {"error": str(e), "code": e.code, "reasons": e.reasons}
+        except ValueError as e:
+            response.status = 400
+            return {"error": str(e)}
+        from services import judge_svc
+        return {"item": item, "lamp": judge_svc.seal_lamp(item_id=item_id)}
+
+    @app.post("/api/blends/seal")
+    def api_seal_blend_by_no():
+        u = require_write()
+        from services import blend_svc as svc
+        body = request.json or {}
+        try:
+            item = svc.seal_blend(
+                item_id=body.get("item_id"),
+                blend_no=str(body.get("blend_no") or "") or None,
+                actor=u["username"],
+            )
+        except svc.SealGateError as e:
+            response.status = 400
+            return {"error": str(e), "code": e.code, "reasons": e.reasons}
+        except ValueError as e:
+            response.status = 400
+            return {"error": str(e)}
+        from services import judge_svc
+        return {"item": item, "lamp": judge_svc.seal_lamp(item_id=item["id"])}
+
+    @app.get("/api/judges/seal-lamp")
+    def api_judge_seal_lamp():
+        # 封存对账灯（judge_svc 终点旁证）：草稿永不绿
+        require_login()
+        from services import judge_svc as svc
+        item_id_raw = _qget("item_id")
+        item_id = int(item_id_raw) if item_id_raw and item_id_raw.isdigit() else None
+        return svc.seal_lamp(
+            blend_no=_qget("blend_no") or None,
+            pile_no=_qget("pile_no") or None,
+            item_id=item_id,
+        )
+
+    @app.get("/api/gate/seal-reconcile")
+    def api_gate_seal_reconcile():
+        # 联读席封存对账：灯语 + 正式集合 + 同批现行档套数
+        require_login()
+        item_id_raw = _qget("item_id")
+        item_id = int(item_id_raw) if item_id_raw and item_id_raw.isdigit() else None
+        return pile_gate.seal_reconcile(
+            blend_no=_qget("blend_no") or None,
+            pile_no=_qget("pile_no") or None,
+            item_id=item_id,
+        )
 
 
     @app.get("/static/<filepath:path>")

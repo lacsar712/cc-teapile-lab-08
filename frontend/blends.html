@@ -11,39 +11,87 @@
   <main class="tea-main">
     <header class="tea-head">
       <h1>拼配封存</h1>
-      <p class="muted">草稿可改；已封存才对外可读</p>
+      <p class="muted">草稿可改、可核对；只有七道联读账实齐套并压入正式指纹的拼配方可「已封存」对外可读</p>
       <p id="session-banner" class="muted">加载会话…</p>
     </header>
     <div id="flash-bar" class="flash hidden"></div>
+
+    <!-- teapile-08 收口：拒因必须停在这条「封存态条」，刷新表格/详情都不抹掉 -->
+    <section id="seal-state-bar" class="seal-state-bar info" aria-live="polite">
+      <span id="seal-pill" class="seal-pill">封存态</span>
+      <div id="seal-state-text" class="seal-state-text"></div>
+    </section>
+
     <section class="card">
-      <div class="card-head"><h2>在仓数据</h2><button type="button" id="btn-refresh">刷新</button></div>
+      <div class="card-head">
+        <h2>封存对账灯（judge_svc 终点旁证 · pile_gate 联读）</h2>
+        <span class="muted">草稿永不涂绿</span>
+      </div>
+      <div class="row">
+        <label style="flex:1 1 260px">核对目标（拼配号 / 渥堆批号 / 记录ID）
+          <input id="lamp-target" type="text" value="BL-景迈03" placeholder="例如 BL-景迈03 / PILE-景迈03 / 2" />
+        </label>
+        <button type="button" id="btn-lamp">点亮对账灯</button>
+        <span class="row" style="gap:6px">
+          <button type="button" class="secondary" data-lamp-target="BL-景迈03">BL-景迈03</button>
+          <button type="button" class="secondary" data-lamp-target="BL-勐海01">BL-勐海01</button>
+        </span>
+      </div>
+      <div id="lamp-out" style="margin-top:10px"><p class="muted">对账灯加载中…</p></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>在仓拼配档（草稿标出 · 行内抬封）</h2>
+        <button type="button" id="btn-refresh">刷新</button>
+      </div>
+      <p class="muted">黄底=草稿拼配（禁止冒充已封存）；绿底=已封存（带正式指纹，重复抬封当场拒回刷）。</p>
       <div id="data-table"></div>
     </section>
+
     <section class="card">
-      <h2>本工序写入</h2>
+      <div class="card-head"><h2>拼配样详情核对（草稿态不变校验）</h2></div>
+      <div id="detail-out"><p class="muted">点击行内「详情 / 对账详情」核对；默认载入联读席目标 BL-景迈03。</p></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>正式封存集合（对外读口 · 只读已封存+指纹）</h2>
+      </div>
+      <div id="sealed-box"><p class="muted">加载正式集合…</p></div>
+    </section>
+
+    <section class="card">
+      <h2>本工序写入（新建只准草稿起档）</h2>
       <form id="action-form" class="grid-form" data-write-only>
         <label>拼配号<input name="blend_no" type="text" required /></label>
         <label>渥堆批号<input name="pile_no" type="text" required /></label>
         <label>判定号<input name="judge_no" type="text" required /></label>
-        <label>状态<input name="status" type="text" required /></label>
+        <label>初始状态<select name="status">
+          <option value="草稿拼配" selected>草稿拼配（唯一允许的起档态）</option>
+        </select></label>
         <label>备注<input name="note" type="text" /></label>
-        <button type="submit" data-write-only>提交写入</button>
+        <button type="submit" data-write-only>提交草稿</button>
       </form>
+      <p class="muted" style="margin-top:8px">「已封存」不能由表单直接写入，只能经行内「抬封封存」闸口：七道链证核对 + 正式指纹物化 + 同批唯一索引兜底。</p>
     </section>
+
     <section class="card">
       <h2>工序汇总</h2>
       <pre id="summary-box" class="mono"></pre>
       <p class="muted">主链：鲜叶入仓 → 渥堆批 → 翻堆 → 温湿巡检 → 水分抽检 → 发酵终点 → 出堆干仓 → 拼配封存</p>
     </section>
+
     <section class="card">
-      <h2>渥堆联读</h2>
+      <h2>渥堆联读（跨表账实）</h2>
       <div class="row">
-        <label>渥堆批号<input id="cross-pile" placeholder="例如 PILE-勐海03" /></label>
+        <label>渥堆批号<input id="cross-pile" type="text" value="PILE-景迈03" placeholder="例如 PILE-景迈03" /></label>
         <button type="button" id="btn-cross">联读</button>
       </div>
       <pre id="cross-out" class="mono"></pre>
       <div id="readiness-box" class="muted" style="margin-top:10px"></div>
     </section>
+
     <section class="card">
       <h2>阻断队列（只读）</h2>
       <div id="triage-hint" class="muted">加载中…</div>

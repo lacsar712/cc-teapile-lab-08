@@ -25,7 +25,21 @@ def snapshot(pile_no: str) -> dict[str, Any]:
         moisture = _row(conn, "SELECT * FROM moisture_test WHERE pile_no=? ORDER BY id DESC LIMIT 1", (pile_no,))
         judge = _row(conn, "SELECT * FROM ferment_judge WHERE pile_no=? ORDER BY id DESC LIMIT 1", (pile_no,))
         store = _row(conn, "SELECT * FROM dry_store WHERE pile_no=? ORDER BY id DESC LIMIT 1", (pile_no,))
-        blend = _row(conn, "SELECT * FROM blend_seal WHERE pile_no=? ORDER BY id DESC LIMIT 1", (pile_no,))
+        # teapile-08 定边：封存栏只读正式集合（已封存+指纹），草稿拆到 draft_blend，
+        # 不再用 ORDER BY id DESC 把最新一条任意状态（可能是草稿/偷封影子）当现行档。
+        blend = _row(
+            conn,
+            "SELECT * FROM blend_seal WHERE pile_no=? AND status='已封存' ORDER BY id DESC LIMIT 1",
+            (pile_no,),
+        )
+        draft_blend = _row(
+            conn,
+            "SELECT * FROM blend_seal WHERE pile_no=? AND status='草稿拼配' ORDER BY id DESC LIMIT 1",
+            (pile_no,),
+        )
+        blend_rows = conn.execute(
+            "SELECT * FROM blend_seal WHERE pile_no=? ORDER BY id DESC", (pile_no,)
+        ).fetchall()
         turn_count = conn.execute(
             "SELECT COUNT(*) AS c FROM turn_log WHERE pile_no=? AND status='已翻'", (pile_no,)
         ).fetchone()["c"]
@@ -39,6 +53,8 @@ def snapshot(pile_no: str) -> dict[str, Any]:
         "judge": dict(judge) if judge else None,
         "store": dict(store) if store else None,
         "blend": dict(blend) if blend else None,
+        "draft_blend": dict(draft_blend) if draft_blend else None,
+        "blend_rows": [dict(r) for r in blend_rows],
         "turn_count": int(turn_count or 0),
     }
     snap["readiness"] = readiness_from_snapshot(snap)
@@ -73,6 +89,15 @@ def triage() -> dict[str, Any]:
             hints.append({"kind": "草稿拼配", "ref": row["blend_no"], "text": "草稿拼配不得冒充已封存"})
         for row in conn.execute("SELECT * FROM blend_seal WHERE status='已封存'").fetchall():
             hints.append({"kind": "已封存", "ref": row["blend_no"], "text": "已封存禁回改草稿拼配"})
+        for row in conn.execute(
+            "SELECT pile_no, COUNT(*) AS c, GROUP_CONCAT(blend_no) AS nos "
+            "FROM blend_seal WHERE status='已封存' GROUP BY pile_no HAVING c>1"
+        ).fetchall():
+            hints.append({
+                "kind": "现行档多套",
+                "ref": row["pile_no"],
+                "text": f"同批已封存现行档有 {row['c']} 套（{row['nos']}），收口要求同批只留一套",
+            })
     return {"count": len(hints), "items": hints[:80]}
 
 
@@ -90,3 +115,54 @@ def board() -> dict[str, Any]:
             "summary_zh": snap["readiness"]["summary_zh"],
         })
     return {"count": len(cards), "items": cards}
+
+
+def sealed_collection(limit: int = 200) -> dict[str, Any]:
+    """对外封存读口的正式集合：只含已封存（指纹档），草稿与影子一律在外。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM blend_seal WHERE status='已封存' ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        total = conn.execute(
+            "SELECT COUNT(*) AS c FROM blend_seal WHERE status='已封存'"
+        ).fetchone()["c"]
+        duplicate_piles = conn.execute(
+            "SELECT pile_no, COUNT(*) AS c FROM blend_seal WHERE status='已封存' "
+            "GROUP BY pile_no HAVING c>1"
+        ).fetchall()
+    items = [dict(r) for r in rows]
+    return {
+        "items": items,
+        "total": int(total or 0),
+        "duplicate_current_piles": [dict(r) for r in duplicate_piles],
+        "read_boundary": "formal_sealed_only; draft_excluded",
+    }
+
+
+def seal_reconcile(*, blend_no: str | None = None, pile_no: str | None = None,
+                   item_id: int | None = None) -> dict[str, Any]:
+    """封存对账（联读席视角）：judge_svc 灯语 + pile_gate 正式集合账实汇总。
+
+    三方（blend_svc 封存档 / judge_svc 终点旁证 / pile_gate 跨表联读）在此对账，
+    灯色以 judge_svc.seal_lamp 为准，正式集合与多套现行档由本层复核。
+    """
+    from services import judge_svc
+
+    lamp = judge_svc.seal_lamp(blend_no=blend_no, pile_no=pile_no, item_id=item_id)
+    pno = lamp.get("pile_no") or pile_no
+    formal = sealed_collection()
+    pile_formal = [it for it in formal["items"] if not pno or it.get("pile_no") == pno]
+    dup_for_pile = [d for d in formal["duplicate_current_piles"] if not pno or d["pile_no"] == pno]
+    reconciled = bool(lamp.get("reconciled")) and not dup_for_pile
+    return {
+        **lamp,
+        "reconciled": reconciled,
+        "formal_set": {
+            "total": formal["total"],
+            "for_pile_count": len(pile_formal),
+            "items": pile_formal,
+        },
+        "duplicate_current_piles": formal["duplicate_current_piles"],
+        "gate": "pile_gate.seal_reconcile",
+    }
